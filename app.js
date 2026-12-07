@@ -144,9 +144,12 @@ function writeCache(key, data) {
 // albums, after discovering episode playback doesn't work) can't
 // accidentally reuse stale data in the old schema.
 function storiesCacheKey(show) {
-  // v2: schema gained per-track durations (`tracks` instead of `uris`) —
-  // bump the key so an old cached entry can't be read in the new shape.
-  return `sk_stories_v2_${show.id}_${show.type}`;
+  // v2: schema gained per-track durations (`tracks` instead of `uris`).
+  // v3: getArtistAlbums now also includes "single"-tagged releases, so a
+  // v2 cache entry may be missing episodes that were silently filtered
+  // out before — bump the key to force a fresh fetch rather than wait out
+  // the TTL.
+  return `sk_stories_v3_${show.id}_${show.type}`;
 }
 
 // Loads (and caches, in memory + localStorage) the story list for a show —
