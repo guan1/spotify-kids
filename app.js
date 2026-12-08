@@ -10,6 +10,20 @@ let wakeLock = null;
 let seekUpdateInterval = null;
 let stallWatchdogInterval = null;
 
+// Bumped every time the player screen is torn down (navigating to another
+// screen, or to another story). Async work from an earlier render — a
+// delayed recovery, a watchdog tick already mid-flight — checks this
+// against the generation it captured at render time, so a result that
+// shows up after the user has moved on is a no-op instead of quietly
+// acting on stale data (e.g. restarting playback for a story the user
+// already left).
+let playerScreenGeneration = 0;
+
+function invalidatePlayerScreen() {
+  playerScreenGeneration++;
+  stopSeekUpdates();
+  stopStallWatchdog();
+}
 function stopSeekUpdates() {
   if (seekUpdateInterval) {
     clearInterval(seekUpdateInterval);
@@ -38,6 +52,12 @@ function computeCumulative(tracks) {
   let total = 0;
   const starts = tracks.map(t => {
     const start = total;
+    if (!t.duration) {
+      // Spotify always returns duration_ms for a real track, so this
+      // would mean a malformed response — surface it rather than letting
+      // every later chapter's offset silently drift wrong.
+      console.warn('Track missing duration, timeline may be inaccurate:', t.uri);
+    }
     total += t.duration || 0;
     return start;
   });
@@ -62,27 +82,50 @@ function matchTrackIndex(tracks, currentTrack) {
   return tracks.findIndex(t => t.uri === currentTrack.uri || t.uri === currentTrack.linked_from?.uri);
 }
 
-// Guards against a runaway auto-advance chain reaction: if playback of a
-// story fails in a way that immediately looks like "finished" (e.g. an
-// unsupported URI type), naively auto-advancing would hammer startPlayback
-// for every remaining story in a fraction of a second — which is exactly
-// what burned a day's API quota once already.
-const autoAdvanceGuard = { showId: null, count: 0, lastAt: 0 };
-function autoAdvanceAllowed(showId) {
-  const now = Date.now();
-  if (autoAdvanceGuard.showId === showId && now - autoAdvanceGuard.lastAt < 15000) {
-    autoAdvanceGuard.count++;
-  } else {
-    autoAdvanceGuard.showId = showId;
-    autoAdvanceGuard.count = 1;
-  }
-  autoAdvanceGuard.lastAt = now;
-  return autoAdvanceGuard.count <= 2;
+// Where a player_state_changed event's current track sits on this story's
+// own cumulative timeline — shared by the live state handler and the
+// stall watchdog so the two can't drift out of sync. Null if the track
+// can't be matched to this story's own track list at all.
+function globalPositionFromState(story, cumulativeStarts, state) {
+  if (!story.tracks) return null;
+  const index = matchTrackIndex(story.tracks, state.track_window.current_track);
+  if (index === -1) return null;
+  return { index, position: (cumulativeStarts[index] ?? 0) + state.position };
 }
-function resetAutoAdvanceGuard() {
-  autoAdvanceGuard.showId = null;
-  autoAdvanceGuard.count = 0;
+
+// Caps how many times an automatic action may fire for a given key within
+// a sliding time window, so a false-positive signal can't retrigger the
+// action in a tight loop and burn Spotify's API quota — which is exactly
+// what happened once already. Shared by the auto-advance and auto-recovery
+// guards below, which otherwise reimplement the same "N per window" logic
+// with their own magic numbers.
+function createRateLimiter(maxCount, windowMs) {
+  let key = null, count = 0, lastAt = 0;
+  return {
+    allow(k = null) {
+      const now = Date.now();
+      if (key === k && now - lastAt < windowMs) {
+        count++;
+      } else {
+        key = k;
+        count = 1;
+      }
+      lastAt = now;
+      return count <= maxCount;
+    },
+    reset() {
+      key = null;
+      count = 0;
+      lastAt = 0;
+    }
+  };
 }
+
+// Module-level (not per-render) because it must survive across the
+// renderPlayerScreen calls that happen consecutively as a show auto-
+// advances through its stories — keyed by showId so switching shows
+// starts a fresh budget.
+const autoAdvanceLimiter = createRateLimiter(2, 15000);
 
 const CONTINUE_KEY = 'sk_continue';
 
@@ -258,9 +301,8 @@ async function renderHomeScreen() {
   // intermittently leaves the next screen stuck waiting for a 'ready' event.
   playerController?.pause();
   releaseWakeLock();
-  resetAutoAdvanceGuard();
-  stopSeekUpdates();
-  stopStallWatchdog();
+  autoAdvanceLimiter.reset();
+  invalidatePlayerScreen();
 
   root.innerHTML = '';
   const grid = el('<div class="grid"></div>');
@@ -325,9 +367,8 @@ async function renderShowScreen(showId) {
 
   playerController?.pause();
   releaseWakeLock();
-  resetAutoAdvanceGuard();
-  stopSeekUpdates();
-  stopStallWatchdog();
+  autoAdvanceLimiter.reset();
+  invalidatePlayerScreen();
   renderLoading('Lade Geschichten…');
 
   let stories;
@@ -372,8 +413,16 @@ async function renderPlayerScreen(showId, storyIndex) {
   const show = SHOWS.find(s => s.id === showId);
   if (!show) return navigate('/');
 
-  stopSeekUpdates(); // navigating prev/next stays on this screen, never re-entering it from scratch
-  stopStallWatchdog();
+  invalidatePlayerScreen(); // navigating prev/next stays on this screen, never re-entering it from scratch
+  const myGeneration = playerScreenGeneration;
+  // True as long as nothing has since torn this render down (navigated to
+  // another screen or another story). Checked before any async
+  // continuation acts on playerController or the DOM, so a result that
+  // arrives after the user has moved on is a no-op instead of quietly
+  // acting on stale data.
+  function isCurrent() {
+    return myGeneration === playerScreenGeneration;
+  }
 
   let stories = storiesCache[showId];
   if (!stories) {
@@ -382,9 +431,13 @@ async function renderPlayerScreen(showId, storyIndex) {
       stories = await loadStories(showId);
     } catch (err) {
       console.error('Failed to load stories for', showId, err);
-      renderError(err.message, () => renderPlayerScreen(showId, storyIndex));
+      // Only show the error if this is still the screen the user is on —
+      // otherwise this is a stale render's failure showing up after a
+      // newer one has already taken over, and would wipe the live screen.
+      if (isCurrent()) renderError(err.message, () => renderPlayerScreen(showId, storyIndex));
       return;
     }
+    if (!isCurrent()) return; // navigated away while stories were loading
   }
   if (!stories[storyIndex]) return navigate('/');
 
@@ -404,12 +457,18 @@ async function renderPlayerScreen(showId, storyIndex) {
   syncCumulative();
 
   async function startAt(trackIndex, positionMs) {
+    if (!isCurrent()) return; // the user has already moved on — don't restart playback for a story they left
     if (show.contextPlaylistId) {
       const contextUri = `spotify:playlist:${show.contextPlaylistId}`;
       await playerController.playContextAtOffset(contextUri, story.tracks[trackIndex].uri, positionMs);
     } else {
       await playerController.playUris(story.tracks.map(t => t.uri), trackIndex, positionMs);
     }
+    // Every fresh play command re-arms the "give it a few real seconds
+    // before trusting an ended-looking state" guard used below — otherwise
+    // a seek or a recovery, long after the story started, would leave that
+    // guard permanently disarmed.
+    playbackStartedAt = Date.now();
   }
 
   root.innerHTML = '';
@@ -445,21 +504,25 @@ async function renderPlayerScreen(showId, storyIndex) {
   nextBtn.disabled = storyIndex === stories.length - 1;
 
   prevBtn.addEventListener('click', () => {
-    resetAutoAdvanceGuard();
+    autoAdvanceLimiter.reset();
     navigate(`/play/${showId}/${storyIndex - 1}`);
   });
   nextBtn.addEventListener('click', () => {
-    resetAutoAdvanceGuard();
+    autoAdvanceLimiter.reset();
     navigate(`/play/${showId}/${storyIndex + 1}`);
   });
   // A tap on play/pause is also the user's natural "something's wrong,
   // nudge it" gesture — if the session looks unresponsive (no state within
   // a beat), treat the tap as a recovery request instead of a no-op toggle.
+  // Only once we've actually started playing at least once, though — the
+  // very first connect also has no state yet, which isn't "stuck".
   playPauseBtn.addEventListener('click', async () => {
+    if (!playbackStartedAt || recoveryInFlight) return;
+    let timer;
     const state = await Promise.race([
       playerController.getCurrentState(),
-      new Promise(resolve => setTimeout(() => resolve(undefined), 1200))
-    ]);
+      new Promise(resolve => { timer = setTimeout(() => resolve(undefined), 1500); })
+    ]).finally(() => clearTimeout(timer));
     if (state === undefined || state === null) {
       recoverPlayback();
     } else {
@@ -492,12 +555,24 @@ async function renderPlayerScreen(showId, storyIndex) {
     if (!cumulativeStarts.length || targetIndex === currentTrackIndex) {
       // Same chapter — cheap client-side seek, no API call.
       playerController?.seek(targetOffset);
+      // Re-arm the "ended" guard here too — seeking close to a chapter's
+      // end can otherwise look exactly like it just finished, including
+      // for every seek on a single-track story (Anna), which only ever
+      // takes this branch.
+      playbackStartedAt = Date.now();
       isSeeking = false;
     } else {
       // Crossing into a different chapter needs a fresh play-at-offset
       // call (the SDK can only seek within the currently playing track).
       startAt(targetIndex, targetOffset)
-        .catch(err => console.error('Seek across chapters failed', err))
+        .catch(err => {
+          console.error('Seek across chapters failed', err);
+          // Playback never actually moved — stop showing the dragged-to
+          // position as current, or it'd keep lying (interpolated forward
+          // every 500ms) until an unrelated state event happens to arrive.
+          knownPosition = lastConfirmed.position;
+          knownAt = Date.now();
+        })
         .finally(() => { isSeeking = false; });
     }
   });
@@ -520,33 +595,41 @@ async function renderPlayerScreen(showId, storyIndex) {
   let autoAdvanceTriggered = false;
   let playbackStartedAt = 0;
   playerController.onStateChange = state => {
+    // Navigated away since this closure was bound — a trailing event from
+    // the story we just left. Skip everything, including the play/pause
+    // icon, which would otherwise briefly show the wrong story's state.
+    if (!isCurrent()) return;
+
     currentStoryPaused = state.paused;
     playPauseBtn.textContent = state.paused ? '⏵' : '⏸';
-
-    // Ignore events that don't belong to this story at all — e.g. a stray
-    // event from the previous story, still arriving while this one's
-    // tracks are being lazily loaded (a prev/next in quick succession).
-    const matchedIndex = story.tracks ? matchTrackIndex(story.tracks, state.track_window.current_track) : -1;
-    if (matchedIndex === -1) return;
-    currentTrackIndex = matchedIndex;
-    const trackStart = cumulativeStarts[currentTrackIndex] ?? 0;
-    const globalPosition = trackStart + state.position;
-    const globalDuration = totalDuration || state.duration;
-
     isPlaying = !state.paused;
-    knownPosition = globalPosition;
-    knownDuration = globalDuration;
-    knownAt = Date.now();
-    lastConfirmed = { position: globalPosition, at: knownAt };
-    if (!isSeeking) {
-      seekSlider.disabled = !globalDuration;
-      seekSlider.max = globalDuration;
-      seekSlider.value = globalPosition;
-      elapsedLabel.textContent = formatTime(globalPosition);
-      totalLabel.textContent = formatTime(globalDuration);
-    }
-
     if (!state.paused) hasStartedPlaying = true;
+
+    // The timeline/position side of things additionally needs the event's
+    // track to be one of this story's own — it normally always is (we're
+    // still the current screen, so this is still our own queue), but
+    // Spotify's relinking can in principle substitute something our match
+    // doesn't recognize. paused/playing state above is still trustworthy
+    // either way; only the position math is skipped here.
+    const matched = globalPositionFromState(story, cumulativeStarts, state);
+    if (matched) {
+      currentTrackIndex = matched.index;
+      const globalPosition = matched.position;
+      const globalDuration = totalDuration || state.duration;
+      knownPosition = globalPosition;
+      knownDuration = globalDuration;
+      knownAt = Date.now();
+      lastConfirmed = { position: globalPosition, at: knownAt };
+      if (!isSeeking) {
+        seekSlider.disabled = !globalDuration;
+        seekSlider.max = globalDuration;
+        seekSlider.value = globalPosition;
+        elapsedLabel.textContent = formatTime(globalPosition);
+        totalLabel.textContent = formatTime(globalDuration);
+      }
+    } else {
+      console.warn('Could not match current track to this story\'s tracks', state.track_window.current_track?.uri);
+    }
 
     // Require a few real seconds of playback before trusting an "ended"
     // signal — an unsupported/broken URI can report a finished-looking
@@ -559,7 +642,7 @@ async function renderPlayerScreen(showId, storyIndex) {
     if (reachedEnd && !autoAdvanceTriggered) {
       autoAdvanceTriggered = true;
       if (storyIndex < stories.length - 1) {
-        if (autoAdvanceAllowed(showId)) {
+        if (autoAdvanceLimiter.allow(showId)) {
           navigate(`/play/${showId}/${storyIndex + 1}`);
         } else {
           console.error('Auto-advance loop detected, stopping.');
@@ -582,60 +665,60 @@ async function renderPlayerScreen(showId, storyIndex) {
   let lastConfirmed = { position: 0, at: 0 };
   let recoveryInFlight = false;
   let consecutiveStalls = 0;
-  let autoRecoveries = { count: 0, windowStart: 0 };
-
-  function autoRecoveryAllowed() {
-    const now = Date.now();
-    if (!autoRecoveries.windowStart || now - autoRecoveries.windowStart > 5 * 60 * 1000) {
-      autoRecoveries = { count: 0, windowStart: now };
-    }
-    autoRecoveries.count++;
-    return autoRecoveries.count <= 2;
-  }
+  // Fresh per story, unlike autoAdvanceLimiter — a new story gets its own
+  // recovery budget rather than sharing one across the whole show.
+  const autoRecoveryLimiter = createRateLimiter(2, 5 * 60 * 1000);
 
   function startStallWatchdog() {
     stopStallWatchdog();
     consecutiveStalls = 0;
     lastConfirmed = { position: knownPosition, at: Date.now() };
-    stallWatchdogInterval = setInterval(async () => {
+    // Clear this specific interval by its own id, not the shared
+    // stopStallWatchdog() — a tick already mid-await when the user
+    // navigates can resume after a newer render has started its own
+    // watchdog, and calling the shared stop would clear that newer one
+    // instead of this stale one.
+    const myInterval = setInterval(async () => {
+      if (!isCurrent()) { clearInterval(myInterval); return; }
       if (recoveryInFlight) return;
       if (!isPlaying) { consecutiveStalls = 0; return; }
 
       const state = await playerController.getCurrentState().catch(() => null);
+      if (!isCurrent()) return; // navigated away while this tick was awaiting
       const now = Date.now();
 
       if (!state) {
         consecutiveStalls++;
       } else {
-        const idx = story.tracks ? matchTrackIndex(story.tracks, state.track_window.current_track) : -1;
-        if (idx === -1) return; // stray event, not this story — skip this tick
-        const realPosition = (cumulativeStarts[idx] ?? 0) + state.position;
+        const matched = globalPositionFromState(story, cumulativeStarts, state);
+        if (!matched) return; // can't confirm a position this tick — try again next time
         const elapsed = now - lastConfirmed.at;
-        const advanced = realPosition - lastConfirmed.position;
+        const advanced = matched.position - lastConfirmed.position;
         // Real playback tracks wall-clock time; if it's barely moved over a
         // real window while we believe it's playing, it looks stalled.
         if (!state.paused && elapsed > 4000 && advanced < 2000) {
           consecutiveStalls++;
         } else {
           consecutiveStalls = 0;
-          lastConfirmed = { position: realPosition, at: now };
+          lastConfirmed = { position: matched.position, at: now };
         }
       }
 
       if (consecutiveStalls >= 2) {
         consecutiveStalls = 0;
-        if (autoRecoveryAllowed()) {
+        if (autoRecoveryLimiter.allow()) {
           recoverPlayback();
         } else {
           console.error('Automatic recovery limit reached — leaving it for a manual play-button tap.');
-          stopStallWatchdog();
+          clearInterval(myInterval);
         }
       }
     }, 6000);
+    stallWatchdogInterval = myInterval;
   }
 
   async function recoverPlayback() {
-    if (recoveryInFlight) return;
+    if (recoveryInFlight || !isCurrent()) return;
     recoveryInFlight = true;
     console.warn('Playback looked stuck — resuming at', lastConfirmed.position);
     renderLoadingOverlay(screen);
@@ -645,24 +728,19 @@ async function renderPlayerScreen(showId, storyIndex) {
       ? lastConfirmed.position - cumulativeStarts[resumeIndex]
       : lastConfirmed.position;
 
-    // Bounded so a wedged SDK can never leave recoveryInFlight stuck true
-    // (which would silently kill the watchdog and leave "Verbinde…" up
-    // forever) — startAt()'s own retry-on-404 path is the real fallback.
-    const attempt = (async () => {
-      await playerController.reconnect();
-      await startAt(resumeIndex, resumeOffset);
-    })();
     try {
-      await Promise.race([
-        attempt,
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Recovery timed out')), 8000))
-      ]);
-      lastConfirmed = { position: lastConfirmed.position, at: Date.now() };
+      // reconnect() is bounded on its own (resolves null rather than
+      // hanging) — if it gives up, there's no device to play on, so stop
+      // here rather than calling startAt() into an unbounded device wait.
+      const deviceId = await playerController.reconnect();
+      if (!deviceId || !isCurrent()) return;
+      await startAt(resumeIndex, resumeOffset); // no-ops itself if we've since navigated away
+      if (isCurrent()) lastConfirmed = { position: lastConfirmed.position, at: Date.now() };
     } catch (err) {
       console.error('Automatic playback recovery failed', err);
     } finally {
-      removeLoadingOverlay(screen);
       recoveryInFlight = false;
+      if (isCurrent()) removeLoadingOverlay(screen);
     }
   }
 
@@ -670,15 +748,17 @@ async function renderPlayerScreen(showId, storyIndex) {
   try {
     if (!story.tracks) {
       story.tracks = await loadAlbumTracks(story.albumId);
+      if (!isCurrent()) return; // navigated away while the album's tracks were loading
       syncCumulative();
     }
-    await startAt(0, 0);
-    playbackStartedAt = Date.now();
+    await startAt(0, 0); // sets playbackStartedAt itself on success
+    if (!isCurrent()) return; // ditto, while the initial play call was in flight
     removeLoadingOverlay(screen);
     acquireWakeLock();
     saveContinueListening({ showId, storyIndex, title: story.title, image: story.image });
     startStallWatchdog();
   } catch (err) {
+    if (!isCurrent()) return; // a stale failure for a story the user already left — not worth surfacing
     console.error('Failed to start playback', err);
     renderError(err.message, () => renderPlayerScreen(showId, storyIndex));
   }

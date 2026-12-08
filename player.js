@@ -60,10 +60,30 @@ class SpotifyPlayerController {
   }
 
   // Resolves with the current device id, waiting for a fresh 'ready' event
-  // if the device has dropped (e.g. after being backgrounded/idle).
-  waitForDevice() {
+  // if the device has dropped (e.g. after being backgrounded/idle). Bounded
+  // — a device that's simply never coming back must not leave every caller
+  // (initial start, the 404 retry below, cross-chapter seeks) waiting
+  // forever; rejecting surfaces as the existing "Nochmal versuchen" error
+  // screen / seek-revert / recovery-cleanup paths instead of a frozen UI.
+  waitForDevice(timeoutMs = 15000) {
     if (this.deviceId) return Promise.resolve(this.deviceId);
-    return new Promise(resolve => this._deviceWaiters.push(resolve));
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onReady = deviceId => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(deviceId);
+      };
+      this._deviceWaiters.push(onReady);
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const idx = this._deviceWaiters.indexOf(onReady);
+        if (idx !== -1) this._deviceWaiters.splice(idx, 1);
+        reject(new Error('Spotify-Gerät antwortet nicht. Bitte nochmal versuchen.'));
+      }, timeoutMs);
+    });
   }
 
   async playUris(uris, offsetIndex = 0, positionMs = 0) {
@@ -114,12 +134,47 @@ class SpotifyPlayerController {
   // time, resolve anyway — the caller's own retry-on-404 path is the
   // ultimate fallback, and this must never hang forever.
   reconnect(timeoutMs = 5000) {
+    const previousDeviceId = this.deviceId;
     this.deviceId = null;
     this.player?.connect();
-    return Promise.race([
-      this.waitForDevice(),
-      new Promise(resolve => setTimeout(() => resolve(null), timeoutMs))
-    ]);
+    return new Promise(resolve => {
+      let settled = false;
+      const onReady = deviceId => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(deviceId);
+      };
+      this._deviceWaiters.push(onReady);
+      // If the timeout wins, remove our own waiter rather than leaving it
+      // in _deviceWaiters forever — over a multi-day session (this app is
+      // designed to run for days without reload), each abandoned waiter
+      // would otherwise sit there until a 'ready' event finally clears the
+      // whole array, slowly accumulating.
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const idx = this._deviceWaiters.indexOf(onReady);
+        if (idx !== -1) this._deviceWaiters.splice(idx, 1);
+        // No fresh 'ready' in time — restore whatever id we had rather
+        // than leaving it permanently null. Not every reconnect() actually
+        // gets a new 'ready' event even when the device is still fine, so
+        // the old id may well still work; if it doesn't, the caller's own
+        // retry-on-404 path (which now has its own bounded wait) takes it
+        // from there instead of this hanging forever.
+        this.deviceId = previousDeviceId;
+        if (previousDeviceId) {
+          // Wake anyone else who called waitForDevice() while we were
+          // waiting (e.g. a story picked right after a "back" tap) —
+          // otherwise they'd sit there for their own full timeout even
+          // though the device was fine the whole time.
+          const waiting = this._deviceWaiters;
+          this._deviceWaiters = [];
+          waiting.forEach(fn => fn(previousDeviceId));
+        }
+        resolve(previousDeviceId);
+      }, timeoutMs);
+    });
   }
 
   disconnect() {
