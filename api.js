@@ -47,15 +47,27 @@ async function getArtist(artistId) {
 // ownership restriction, unlike playlist track contents.
 async function getArtistAlbums(artistId) {
   const albums = [];
-  let url = `/artists/${artistId}/albums?limit=10&include_groups=album`;
+  // Back-catalog audio dramas aren't tagged consistently — the same kind
+  // of multi-track episode can be classified as either "album" or
+  // "single" on Spotify, and asking for "album" alone silently drops
+  // whichever episodes happen to be tagged "single".
+  let url = `/artists/${artistId}/albums?limit=10&include_groups=album,single`;
   while (url) {
     const page = await apiFetch(url);
     albums.push(...page.items);
     url = page.next ? page.next.replace(API_BASE, '') : null;
   }
+  // The same episode could in principle show up under both tags — keep
+  // one entry per title.
+  const seen = new Set();
+  const deduped = albums.filter(album => {
+    if (seen.has(album.name)) return false;
+    seen.add(album.name);
+    return true;
+  });
   // Oldest (episode 1) first.
-  albums.sort((a, b) => (a.release_date || '').localeCompare(b.release_date || ''));
-  return albums;
+  deduped.sort((a, b) => (a.release_date || '').localeCompare(b.release_date || ''));
+  return deduped;
 }
 
 // Follows pagination to return every track on the album, in order.
