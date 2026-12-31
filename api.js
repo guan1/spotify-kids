@@ -27,7 +27,9 @@ async function apiFetch(path, options = {}, isRetry = false) {
 
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    throw new Error(`Spotify API ${res.status} on ${path}: ${text}`);
+    const err = new Error(`Spotify API ${res.status} on ${path}: ${text}`);
+    err.status = res.status;
+    throw err;
   }
   if (res.status === 204) return null;
   return res.json();

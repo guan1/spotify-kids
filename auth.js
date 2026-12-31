@@ -87,30 +87,63 @@ async function handleRedirectIfPresent() {
   return true;
 }
 
+// Spotify may rotate the refresh token on every use, so two concurrent
+// refreshes (several API calls firing at once with an expired token, which
+// the home screen does on every load) would have the second one try to
+// redeem a refresh_token the first already consumed. Share one in-flight
+// attempt instead of letting each caller start its own.
+let refreshPromise = null;
+
 async function refreshAccessToken() {
-  const tokens = loadTokens();
-  if (!tokens || !tokens.refresh_token) throw new Error('Not logged in');
+  if (refreshPromise) return refreshPromise;
 
-  const body = new URLSearchParams({
-    client_id: SPOTIFY_CONFIG.clientId,
-    grant_type: 'refresh_token',
-    refresh_token: tokens.refresh_token
-  });
+  refreshPromise = (async () => {
+    const tokens = loadTokens();
+    if (!tokens || !tokens.refresh_token) throw new Error('Not logged in');
 
-  const res = await fetch('https://accounts.spotify.com/api/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body
-  });
-  if (!res.ok) throw new Error('Token refresh failed: ' + (await res.text()));
-  const data = await res.json();
-  const updated = {
-    access_token: data.access_token,
-    refresh_token: data.refresh_token || tokens.refresh_token,
-    expires_at: Date.now() + data.expires_in * 1000
-  };
-  saveTokens(updated);
-  return updated;
+    const body = new URLSearchParams({
+      client_id: SPOTIFY_CONFIG.clientId,
+      grant_type: 'refresh_token',
+      refresh_token: tokens.refresh_token
+    });
+
+    const res = await fetch('https://accounts.spotify.com/api/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      // invalid_grant means the refresh token itself is dead (revoked,
+      // expired, or already consumed by a rotation) — no amount of
+      // retrying will fix that. logout() alone would still leave every
+      // open screen's in-memory state (and any in-flight retry) running
+      // against a login that's already gone, with no way back to the
+      // login screen without a manual reload — hard to do from inside
+      // Guided Access. Force that reload here instead.
+      let errorCode;
+      try { errorCode = JSON.parse(text).error; } catch {}
+      if (errorCode === 'invalid_grant') {
+        logout();
+        window.location.reload();
+      }
+      throw new Error('Token refresh failed: ' + text);
+    }
+    const data = await res.json();
+    const updated = {
+      access_token: data.access_token,
+      refresh_token: data.refresh_token || tokens.refresh_token,
+      expires_at: Date.now() + data.expires_in * 1000
+    };
+    saveTokens(updated);
+    return updated;
+  })();
+
+  try {
+    return await refreshPromise;
+  } finally {
+    refreshPromise = null;
+  }
 }
 
 // Returns a valid access token, refreshing first if it's expired or about to expire.
