@@ -29,6 +29,9 @@ const SPOTIFY_CONFIG = {
 //     instead of the artist's own image (playlist metadata is public
 //     regardless of ownership) — from a playlist's share link
 //     https://open.spotify.com/playlist/<ID>
+//   titleFilter: optional — if given, only albums whose title contains this
+//     substring (case-insensitive) become stories. Use this to carve a
+//     sub-series out of an artist's catalog into its own top-level tile.
 //
 // type: 'episodes' — each story is one episode of a podcast show. Metadata
 //   (title/image/uri) comes from the public /shows/{id}/episodes endpoint.
@@ -68,5 +71,27 @@ const SHOWS = [
     type: 'episodes',
     showId: '1wDRxT0vAx2gU3cSgcNcL5',
     contextPlaylistId: '2DE2ztUJpHMl1RVFaASE2j'
+  },
+  {
+    id: 'wasistwas',
+    name: 'Was Ist Was Junior',
+    type: 'albums',
+    playlistId: '3BXRUnjGLzKLmoevnVLh6y',
+    artistId: '4MpuODBeOH8gBHqVZtXa7U'
+  },
+  {
+    id: 'naturfuechse',
+    name: 'Die Naturfüchse',
+    type: 'albums',
+    playlistId: '7qqSgmZQHdHV5JdCzkUFJO',
+    artistId: '4MpuODBeOH8gBHqVZtXa7U',
+    titleFilter: 'Naturfüchse'
+  },
+  {
+    id: 'checkpod',
+    name: 'CheckPod Klassiker: Erfindungen',
+    type: 'episodes',
+    showId: '5b52JKQu8po2Z4PsHPz3a4',
+    contextPlaylistId: '5QkHk2Ymn17ZdEdRsPWQqe'
   }
 ];

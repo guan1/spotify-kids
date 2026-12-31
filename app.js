@@ -254,7 +254,11 @@ async function fetchAndCacheStories(showId) {
         tracks: [{ uri: episode.uri, duration: episode.duration_ms }]
       }));
     } else {
-      const albums = await getArtistAlbums(show.artistId);
+      let albums = await getArtistAlbums(show.artistId);
+      if (show.titleFilter) {
+        const needle = show.titleFilter.toLowerCase();
+        albums = albums.filter(album => album.name.toLowerCase().includes(needle));
+      }
       stories = albums.map(album => ({
         title: album.name,
         image: album.images?.[0]?.url || null,
