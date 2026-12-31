@@ -12,10 +12,17 @@ class SpotifyPlayerController {
   // Loads the SDK script once and resolves when window.onSpotifyWebPlaybackSDKReady fires.
   static loadSdk() {
     if (window.__sdkLoadPromise) return window.__sdkLoadPromise;
-    window.__sdkLoadPromise = new Promise(resolve => {
+    window.__sdkLoadPromise = new Promise((resolve, reject) => {
       window.onSpotifyWebPlaybackSDKReady = resolve;
       const script = document.createElement('script');
       script.src = 'https://sdk.scdn.co/spotify-player.js';
+      script.onerror = () => {
+        // A failed load must not permanently wedge every future attempt —
+        // clear the cached promise so the next connect() tries again.
+        window.__sdkLoadPromise = null;
+        script.remove();
+        reject(new Error('Spotify SDK konnte nicht geladen werden.'));
+      };
       document.head.appendChild(script);
     });
     return window.__sdkLoadPromise;
@@ -24,9 +31,48 @@ class SpotifyPlayerController {
   async connect() {
     if (this._connectPromise) return this._connectPromise;
 
+    // Assigned synchronously, before the first await below, so a second
+    // connect() call that comes in while this one is still loading the SDK
+    // sees it immediately and shares it, instead of racing ahead to create
+    // its own second Spotify.Player.
+    const promise = this._establishConnection();
+    this._connectPromise = promise;
+
+    try {
+      return await promise;
+    } catch (err) {
+      // Only clean up if nothing has since replaced this attempt with a
+      // newer one (e.g. a retry started by a different caller).
+      if (this._connectPromise === promise) {
+        this.player?.disconnect();
+        this.player = null;
+        this._connectPromise = null;
+      }
+      throw err;
+    }
+  }
+
+  async _establishConnection() {
     await SpotifyPlayerController.loadSdk();
 
-    this._connectPromise = new Promise((resolve, reject) => {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      // 'ready' can simply never fire (bad network, SDK bug) — without a
+      // bound here, connect() hangs forever and waitForDevice()'s own
+      // timeout never even gets reached, since it's only awaited after
+      // connect() resolves.
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error('Spotify-Gerät antwortet nicht. Bitte nochmal versuchen.'));
+      }, 15000);
+      const settle = (fn, arg) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn(arg);
+      };
+
       this.player = new Spotify.Player({
         name: 'SpotifyKids',
         getOAuthToken: cb => getValidAccessToken().then(cb),
@@ -37,16 +83,16 @@ class SpotifyPlayerController {
         this.deviceId = device_id;
         this._deviceWaiters.forEach(fn => fn(device_id));
         this._deviceWaiters = [];
-        resolve(device_id);
+        settle(resolve, device_id);
       });
 
       this.player.addListener('not_ready', () => {
         this.deviceId = null;
       });
 
-      this.player.addListener('initialization_error', ({ message }) => reject(new Error(message)));
-      this.player.addListener('authentication_error', ({ message }) => reject(new Error(message)));
-      this.player.addListener('account_error', ({ message }) => reject(new Error('Spotify Premium is required: ' + message)));
+      this.player.addListener('initialization_error', ({ message }) => settle(reject, new Error(message)));
+      this.player.addListener('authentication_error', ({ message }) => settle(reject, new Error(message)));
+      this.player.addListener('account_error', ({ message }) => settle(reject, new Error('Spotify Premium is required: ' + message)));
 
       // Live for the lifetime of the controller, not just the first render's screen.
       this.player.addListener('player_state_changed', state => {
@@ -55,8 +101,6 @@ class SpotifyPlayerController {
 
       this.player.connect();
     });
-
-    return this._connectPromise;
   }
 
   // Resolves with the current device id, waiting for a fresh 'ready' event
@@ -86,27 +130,33 @@ class SpotifyPlayerController {
     });
   }
 
-  async playUris(uris, offsetIndex = 0, positionMs = 0) {
-    await this._playWithDeviceRetry(deviceId => startPlayback(deviceId, uris, offsetIndex, positionMs));
+  // isCurrent, when given, is checked right before every actual play PUT —
+  // connect()/waitForDevice() can take seconds, and without this a user who
+  // has already navigated away (back to the grid, or on to another story)
+  // would still hear audio start underneath them once the call lands.
+  async playUris(uris, offsetIndex = 0, positionMs = 0, isCurrent) {
+    await this._playWithDeviceRetry(deviceId => startPlayback(deviceId, uris, offsetIndex, positionMs), isCurrent);
   }
 
   // Used for podcast-episode shows — see startPlaybackAtOffset in api.js.
-  async playContextAtOffset(contextUri, offsetUri, positionMs = 0) {
-    await this._playWithDeviceRetry(deviceId => startPlaybackAtOffset(deviceId, contextUri, offsetUri, positionMs));
+  async playContextAtOffset(contextUri, offsetUri, positionMs = 0, isCurrent) {
+    await this._playWithDeviceRetry(deviceId => startPlaybackAtOffset(deviceId, contextUri, offsetUri, positionMs), isCurrent);
   }
 
-  async _playWithDeviceRetry(play) {
+  async _playWithDeviceRetry(play, isCurrent) {
     await this.connect();
     const deviceId = await this.waitForDevice();
+    if (isCurrent && !isCurrent()) return;
     try {
       await play(deviceId);
     } catch (err) {
-      if (!String(err.message).includes('404')) throw err;
+      if (err.status !== 404) throw err;
       // Device dropped between connect and play — nudge the SDK to
       // re-establish it, then retry once.
       this.deviceId = null;
       this.player.connect();
       const freshDeviceId = await this.waitForDevice();
+      if (isCurrent && !isCurrent()) return;
       await play(freshDeviceId);
     }
   }
@@ -123,7 +173,10 @@ class SpotifyPlayerController {
     return this.player?.seek(positionMs);
   }
 
-  getCurrentState() {
+  // Always a promise (never the bare `undefined` that `this.player?.…`
+  // would give after disconnect()) — callers chain `.catch()` straight off
+  // this, which throws instead of being caught if this isn't a promise.
+  async getCurrentState() {
     return this.player?.getCurrentState();
   }
 

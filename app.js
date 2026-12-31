@@ -139,11 +139,31 @@ function loadContinueListening() {
     return null;
   }
 }
+// A saved continue-listening entry stores a story index, but a show's
+// story list can shift under it (e.g. a previously single-tagged episode
+// getting picked up by a later catalog fetch) — match by title, same as
+// getArtistAlbums already dedupes by, and only trust the saved index as a
+// fast path when it still lines up. Returns -1 if the story is gone.
+function continueIndex(entry, stories) {
+  if (stories[entry.storyIndex]?.title === entry.title) return entry.storyIndex;
+  return stories.findIndex(s => s.title === entry.title);
+}
 
+// prev/next between stories calls this again without ever releasing the
+// previous lock in between — skip re-requesting if one is already held, and
+// if the user has since left the player screen while the request was in
+// flight (checked via the hash, the same signal the visibilitychange
+// listener below already uses), release the one we just got instead of
+// leaving it held behind them.
 async function acquireWakeLock() {
-  if (!('wakeLock' in navigator)) return;
+  if (!('wakeLock' in navigator) || (wakeLock && !wakeLock.released)) return;
   try {
-    wakeLock = await navigator.wakeLock.request('screen');
+    const lock = await navigator.wakeLock.request('screen');
+    if ((wakeLock && !wakeLock.released) || !window.location.hash.startsWith('#/play/')) {
+      lock.release().catch(() => {});
+      return;
+    }
+    wakeLock = lock;
   } catch (err) {
     console.warn('Wake lock request failed', err);
   }
@@ -213,31 +233,47 @@ async function loadStories(showId) {
   return stories;
 }
 
+// Keyed by showId so a show the owner's kid is tapping into right as the
+// home screen's own background refresh kicks off doesn't fire the same
+// paginated fetch twice — both burn the same Spotify Development Mode quota.
+const storiesFetchInFlight = {};
+
 async function fetchAndCacheStories(showId) {
-  const show = SHOWS.find(s => s.id === showId);
-  let stories;
+  if (storiesFetchInFlight[showId]) return storiesFetchInFlight[showId];
 
-  if (show.type === 'episodes') {
-    const episodes = await getShowEpisodes(show.showId);
-    stories = episodes.map(episode => ({
-      title: episode.name,
-      image: episode.images?.[0]?.url || null,
-      // Episodes carry their own URI and duration directly, no lookup needed.
-      tracks: [{ uri: episode.uri, duration: episode.duration_ms }]
-    }));
-  } else {
-    const albums = await getArtistAlbums(show.artistId);
-    stories = albums.map(album => ({
-      title: album.name,
-      image: album.images?.[0]?.url || null,
-      albumId: album.id,
-      tracks: null
-    }));
+  const promise = (async () => {
+    const show = SHOWS.find(s => s.id === showId);
+    let stories;
+
+    if (show.type === 'episodes') {
+      const episodes = await getShowEpisodes(show.showId);
+      stories = episodes.map(episode => ({
+        title: episode.name,
+        image: episode.images?.[0]?.url || null,
+        // Episodes carry their own URI and duration directly, no lookup needed.
+        tracks: [{ uri: episode.uri, duration: episode.duration_ms }]
+      }));
+    } else {
+      const albums = await getArtistAlbums(show.artistId);
+      stories = albums.map(album => ({
+        title: album.name,
+        image: album.images?.[0]?.url || null,
+        albumId: album.id,
+        tracks: null
+      }));
+    }
+
+    storiesCache[showId] = stories;
+    writeCache(storiesCacheKey(show), stories);
+    return stories;
+  })();
+
+  storiesFetchInFlight[showId] = promise;
+  try {
+    return await promise;
+  } finally {
+    delete storiesFetchInFlight[showId];
   }
-
-  storiesCache[showId] = stories;
-  writeCache(storiesCacheKey(show), stories);
-  return stories;
 }
 
 // The app can run for days without a real reload (e.g. an iPad pinned in
@@ -262,6 +298,16 @@ async function loadAlbumTracks(albumId) {
   const tracks = rawTracks.map(t => ({ uri: t.uri, duration: t.duration_ms }));
   writeCache(cacheKey, tracks);
   return tracks;
+}
+
+// Story titles and playlist/show names come from Spotify's catalog, and
+// error messages can embed a raw API response body — none of that is
+// trusted input, but every screen below splices it straight into an
+// innerHTML template literal.
+function escapeHtml(str) {
+  return String(str).replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
 }
 
 function el(html) {
@@ -312,12 +358,26 @@ async function renderHomeScreen() {
   if (continueEntry) {
     const tile = el(`
       <button class="tile continue-tile">
-        <img alt="" src="${continueEntry.image || ''}">
+        <img alt="" src="${escapeHtml(continueEntry.image || '')}">
         <span class="badge">▶</span>
-        <span class="tile-label">Weiter hören: ${continueEntry.title}</span>
+        <span class="tile-label">Weiter hören: ${escapeHtml(continueEntry.title)}</span>
       </button>
     `);
-    tile.addEventListener('click', () => navigate(`/play/${continueEntry.showId}/${continueEntry.storyIndex}`));
+    tile.addEventListener('click', async () => {
+      const myGeneration = playerScreenGeneration;
+      renderLoading('Lade Geschichten…'); // the 24h cache may have expired, meaning a full re-fetch
+      let index = -1;
+      try {
+        index = continueIndex(continueEntry, await loadStories(continueEntry.showId));
+      } catch (err) {
+        console.error('Failed to load stories for continue-listening tile', err);
+      }
+      // Checked after the catch too — a failure here is still stale once
+      // the child has since opened something else, and must not yank them
+      // away from whatever screen they're actually looking at now.
+      if (myGeneration !== playerScreenGeneration) return;
+      navigate(index === -1 ? `/show/${continueEntry.showId}` : `/play/${continueEntry.showId}/${index}`);
+    });
     grid.appendChild(tile);
   }
 
@@ -326,8 +386,8 @@ async function renderHomeScreen() {
 
     const tile = el(`
       <button class="tile">
-        <img alt="" src="${playlistImageCache[show.id] || ''}">
-        <span class="tile-label">${show.name}</span>
+        <img alt="" src="${escapeHtml(playlistImageCache[show.id] || '')}">
+        <span class="tile-label">${escapeHtml(show.name)}</span>
       </button>
     `);
     tile.addEventListener('click', () => navigate(`/show/${show.id}`));
@@ -369,6 +429,13 @@ async function renderShowScreen(showId) {
   releaseWakeLock();
   autoAdvanceLimiter.reset();
   invalidatePlayerScreen();
+  // Guards against a slower, earlier renderShowScreen/renderPlayerScreen
+  // call's loadStories() landing after the user has since moved on to a
+  // different screen, which would otherwise wipe whatever is live now.
+  const myGeneration = playerScreenGeneration;
+  function isCurrent() {
+    return myGeneration === playerScreenGeneration;
+  }
   renderLoading('Lade Geschichten…');
 
   let stories;
@@ -376,9 +443,10 @@ async function renderShowScreen(showId) {
     stories = await loadStories(showId);
   } catch (err) {
     console.error('Failed to load stories for', showId, err);
-    renderError(err.message, () => renderShowScreen(showId));
+    if (isCurrent()) renderError(err.message, () => renderShowScreen(showId));
     return;
   }
+  if (!isCurrent()) return;
 
   root.innerHTML = '';
   const header = el(`
@@ -393,14 +461,15 @@ async function renderShowScreen(showId) {
   root.appendChild(grid);
 
   const continueEntry = loadContinueListening();
+  const continuingIndex = continueEntry?.showId === showId ? continueIndex(continueEntry, stories) : -1;
 
   stories.forEach((story, index) => {
-    const isNowPlaying = continueEntry?.showId === showId && continueEntry?.storyIndex === index;
+    const isNowPlaying = index === continuingIndex;
     const tile = el(`
       <button class="tile">
-        <img alt="" src="${story.image || ''}">
+        <img alt="" src="${escapeHtml(story.image || '')}">
         ${isNowPlaying ? '<span class="badge">▶</span>' : ''}
-        <span class="tile-label">${story.title}</span>
+        <span class="tile-label">${escapeHtml(story.title)}</span>
       </button>
     `);
     tile.addEventListener('click', () => navigate(`/play/${showId}/${index}`));
@@ -460,10 +529,11 @@ async function renderPlayerScreen(showId, storyIndex) {
     if (!isCurrent()) return; // the user has already moved on — don't restart playback for a story they left
     if (show.contextPlaylistId) {
       const contextUri = `spotify:playlist:${show.contextPlaylistId}`;
-      await playerController.playContextAtOffset(contextUri, story.tracks[trackIndex].uri, positionMs);
+      await playerController.playContextAtOffset(contextUri, story.tracks[trackIndex].uri, positionMs, isCurrent);
     } else {
-      await playerController.playUris(story.tracks.map(t => t.uri), trackIndex, positionMs);
+      await playerController.playUris(story.tracks.map(t => t.uri), trackIndex, positionMs, isCurrent);
     }
+    if (!isCurrent()) return;
     // Every fresh play command re-arms the "give it a few real seconds
     // before trusting an ended-looking state" guard used below — otherwise
     // a seek or a recovery, long after the story started, would leave that
@@ -473,7 +543,7 @@ async function renderPlayerScreen(showId, storyIndex) {
 
   root.innerHTML = '';
   const screen = el(`
-    <div class="player-screen" style="background-image:url('${story.image || ''}')">
+    <div class="player-screen" style="background-image:url('${escapeHtml(story.image || '')}')">
       <button class="back-button" aria-label="Zurück">←</button>
       <div class="player-controls">
         <div class="seek-bar">
@@ -523,6 +593,7 @@ async function renderPlayerScreen(showId, storyIndex) {
       playerController.getCurrentState(),
       new Promise(resolve => { timer = setTimeout(() => resolve(undefined), 1500); })
     ]).finally(() => clearTimeout(timer));
+    if (!isCurrent()) return; // the up-to-1.5s wait above can outlast a "back" tap
     if (state === undefined || state === null) {
       recoverPlayback();
     } else {
@@ -598,7 +669,15 @@ async function renderPlayerScreen(showId, storyIndex) {
     // Navigated away since this closure was bound — a trailing event from
     // the story we just left. Skip everything, including the play/pause
     // icon, which would otherwise briefly show the wrong story's state.
-    if (!isCurrent()) return;
+    if (!isCurrent()) {
+      // A play call that was still in flight when the user left can land
+      // after the fact and start audio behind whatever screen is now
+      // showing — the isCurrent() guards before each play PUT only shrink
+      // that window, they can't close it. If that happens, stop it rather
+      // than leaving a stale story quietly playing.
+      if (!state.paused) playerController.pause();
+      return;
+    }
 
     currentStoryPaused = state.paused;
     playPauseBtn.textContent = state.paused ? '⏵' : '⏸';
@@ -760,6 +839,7 @@ async function renderPlayerScreen(showId, storyIndex) {
   } catch (err) {
     if (!isCurrent()) return; // a stale failure for a story the user already left — not worth surfacing
     console.error('Failed to start playback', err);
+    playerController?.pause(); // the previous story may still be playing behind the error screen
     renderError(err.message, () => renderPlayerScreen(showId, storyIndex));
   }
 }
@@ -768,7 +848,7 @@ function renderError(message, retry) {
   root.innerHTML = '';
   const screen = el(`
     <div class="login-screen">
-      <p class="error">${message}</p>
+      <p class="error">${escapeHtml(message)}</p>
       <button class="login-button">Nochmal versuchen</button>
     </div>
   `);
@@ -803,7 +883,7 @@ function renderLoginScreen(errorMessage) {
   const screen = el(`
     <div class="login-screen">
       <button class="login-button">Mit Spotify verbinden</button>
-      ${errorMessage ? `<p class="error">${errorMessage}</p>` : ''}
+      ${errorMessage ? `<p class="error">${escapeHtml(errorMessage)}</p>` : ''}
     </div>
   `);
   screen.querySelector('.login-button').addEventListener('click', startLogin);
